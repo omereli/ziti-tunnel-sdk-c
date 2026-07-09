@@ -52,6 +52,9 @@ struct hosted_io_ctx_s {
     const char *computed_dst_port;
     char resolved_dst[80];
     tlsuv_connector_req connector_req;
+    uv_getaddrinfo_t *resolve_req;
+    uv_timer_t *connect_timer;
+    bool timed_out;
     union {
         uv_tcp_t tcp;
         uv_udp_t udp;
@@ -139,6 +142,50 @@ void ziti_hosted_serv_conn_close_cb(ziti_connection serv) {
     free_hosted_service_ctx(hosted_ctx);
 }
 
+static void connect_timer_close_cb(uv_handle_t *h) {
+    free(h);
+}
+
+static void stop_connect_timer(struct hosted_io_ctx_s *io_ctx) {
+    if (io_ctx != NULL && io_ctx->connect_timer != NULL) {
+        uv_timer_stop(io_ctx->connect_timer);
+        uv_close((uv_handle_t *) io_ctx->connect_timer, connect_timer_close_cb);
+        io_ctx->connect_timer = NULL;
+    }
+}
+
+static void on_hosted_connect_timeout(uv_timer_t *t) {
+    hosted_io_context io = t->data;
+    ZITI_LOG(ERROR, "hosted_service[%s] client[%s]: connect to %s:%s timed out after %lldms",
+             io->service->service_name, io->client_identity,
+             io->computed_dst_ip_or_hn, io->computed_dst_port, (long long) io->service->connect_timeout_ms);
+    io->timed_out = true;
+    if (io->connector_req != NULL) {
+        io->service->connector->cancel(io->connector_req);
+        io->connector_req = NULL;
+    } else if (io->resolve_req != NULL) {
+        uv_cancel((uv_req_t *) io->resolve_req);
+        io->resolve_req = NULL;
+    }
+}
+
+static void arm_connect_timer(hosted_io_context io) {
+    if (io->service->connect_timeout_ms <= 0) {
+        return;
+    }
+    io->connect_timer = calloc(1, sizeof(uv_timer_t));
+    if (io->connect_timer == NULL) {
+        ZITI_LOG(WARN, "hosted_service[%s] client[%s]: could not allocate connect-timeout guard; "
+                       "dial to %s:%s will not be time-bounded",
+                 io->service->service_name, io->client_identity,
+                 io->computed_dst_ip_or_hn, io->computed_dst_port);
+        return;
+    }
+    uv_timer_init(io->service->tnlr_ctx->loop, io->connect_timer);
+    io->connect_timer->data = io;
+    uv_timer_start(io->connect_timer, on_hosted_connect_timeout, (uint64_t) io->service->connect_timeout_ms, 0);
+}
+
 static void hosted_server_close_cb(uv_handle_t *handle) {
     struct hosted_io_ctx_s *io_ctx = handle->data;
     if (io_ctx->client) {
@@ -157,6 +204,16 @@ static void hosted_server_close(struct hosted_io_ctx_s *io_ctx) {
     if (io_ctx == NULL) {
         return;
     }
+
+    if (io_ctx->connector_req != NULL) {
+        io_ctx->service->connector->cancel(io_ctx->connector_req);
+        io_ctx->connector_req = NULL;
+    }
+    if (io_ctx->resolve_req != NULL) {
+        uv_cancel((uv_req_t *) io_ctx->resolve_req);
+        io_ctx->resolve_req = NULL;
+    }
+    stop_connect_timer(io_ctx);
 
     safe_close(&io_ctx->server, hosted_server_close_cb);
 }
@@ -270,6 +327,12 @@ static void complete_hosted_tcp_connection(hosted_io_context io_ctx) {
 static void on_hosted_tcp_connector_connect(uv_os_sock_t sock, int status, void *ctx) {
     hosted_io_context io = ctx;
     io->connector_req = NULL;
+    stop_connect_timer(io);
+
+    if (io->timed_out) {
+        hosted_server_close(io);
+        return;
+    }
 
     if (status != 0) {
         ZITI_LOG(ERROR, "hosted_service[%s] client[%s]: connect to %s:%s failed: %s",
@@ -759,6 +822,9 @@ static void on_hosted_client_connect(ziti_connection serv, ziti_connection clt, 
                  service_ctx->proxy_connector != NULL ? " through proxy" : "");
         io->connector_req = service_ctx->connector->connect(service_ctx->tnlr_ctx->loop, service_ctx->connector,
                                                             ip_or_hn, port, on_hosted_tcp_connector_connect, io);
+        if (io->connector_req != NULL) {
+            arm_connect_timer(io);
+        }
         return;
     }
 
@@ -776,16 +842,18 @@ static void on_hosted_client_connect(ziti_connection serv, ziti_connection clt, 
     hints.ai_flags = AI_NUMERICSERV;
     if (is_ip) hints.ai_flags |= AI_NUMERICHOST;
 
-    uv_getaddrinfo_t *ai_req = calloc(1, sizeof(uv_getaddrinfo_t));
-    ai_req->data = io;
-    int s = uv_getaddrinfo(service_ctx->tnlr_ctx->loop, ai_req, on_hosted_client_connect_resolved, ip_or_hn, port, &hints);
+    io->resolve_req = calloc(1, sizeof(uv_getaddrinfo_t));
+    io->resolve_req->data = io;
+    int s = uv_getaddrinfo(service_ctx->tnlr_ctx->loop, io->resolve_req, on_hosted_client_connect_resolved, ip_or_hn, port, &hints);
     if (s != 0) {
         ZITI_LOG(ERROR, "hosted_service[%s] client[%s]: getaddrinfo(%s:%s:%s) failed: %s",
                  service_ctx->service_name, io->client_identity, protocol, ip_or_hn, port, uv_strerror(s));
-        free(ai_req);
+        free(io->resolve_req);
+        io->resolve_req = NULL;
         hosted_server_close(io);
         return;
     }
+    arm_connect_timer(io);
 }
 
 static void on_hosted_client_connect_resolved(uv_getaddrinfo_t* ai_req, int status, struct addrinfo* res) {
@@ -794,6 +862,16 @@ static void on_hosted_client_connect_resolved(uv_getaddrinfo_t* ai_req, int stat
         ZITI_LOG(ERROR, "null io");
         if (status >= 0) uv_freeaddrinfo(res);
         free(ai_req);
+        return;
+    }
+
+    stop_connect_timer(io);
+    io->resolve_req = NULL;
+
+    if (io->timed_out) {
+        if (status >= 0) uv_freeaddrinfo(res);
+        free(ai_req);
+        hosted_server_close(io);
         return;
     }
 
@@ -867,6 +945,18 @@ static void hosted_listen_cb(ziti_connection serv, int status) {
 .terminator_precedence = PRECEDENCE.DEFAULT,    \
 .terminator_cost = 0, }
 
+static int64_t connect_timeout_ms_from_cfg(const ziti_listen_options *lo) {
+    if (lo != NULL) {
+        if (lo->connect_timeout > 0) {
+            return (int64_t) DURATION_MILLISECONDS(lo->connect_timeout);
+        }
+        if (lo->connect_timeout_seconds > 0) {
+            return (int64_t) lo->connect_timeout_seconds * 1000;
+        }
+    }
+    return (int64_t) DEFAULT_LISTEN_OPTS.connect_timeout_seconds * 1000;
+}
+
 static void listen_opts_from_host_cfg_v1(ziti_listen_opts *opts, const ziti_listen_options *config_listen_options) {
     *opts = DEFAULT_LISTEN_OPTS;
 
@@ -876,6 +966,9 @@ static void listen_opts_from_host_cfg_v1(ziti_listen_opts *opts, const ziti_list
         int cfg_max_conns = (int)config_listen_options->max_connections;
         opts->max_connections = cfg_max_conns > 0 ? cfg_max_conns : DEFAULT_LISTEN_OPTS.max_connections;
         int cfg_to = (int)config_listen_options->connect_timeout_seconds;
+        if (cfg_to <= 0 && config_listen_options->connect_timeout > 0) {
+            cfg_to = (int)((config_listen_options->connect_timeout + SECOND - 1) / SECOND);
+        }
         opts->connect_timeout_seconds = cfg_to > 0 ? cfg_to : DEFAULT_LISTEN_OPTS.connect_timeout_seconds;
         opts->terminator_cost = config_listen_options->cost;
 
@@ -914,6 +1007,7 @@ host_ctx_t *ziti_sdk_c_host(void *ziti_ctx, tunneler_context tnlr, const char *s
     host_ctx->tnlr_ctx = tnlr;
     host_ctx->cfg_type = cfg_type;
     host_ctx->cfg = cfg;
+    host_ctx->connect_timeout_ms = connect_timeout_ms_from_cfg(NULL);
 
     const char *display_proto = "?", *display_addr = "?";
     char display_port[12] = { '?', '\0' };
@@ -924,6 +1018,7 @@ host_ctx_t *ziti_sdk_c_host(void *ziti_ctx, tunneler_context tnlr, const char *s
             const ziti_host_cfg_v1 *host_v1_cfg = cfg;
             listen_opts_from_host_cfg_v1(&listen_opts, host_v1_cfg->listen_options);
             listen_opts_p = &listen_opts;
+            host_ctx->connect_timeout_ms = connect_timeout_ms_from_cfg(host_v1_cfg->listen_options);
             int i;
 
             host_ctx->forward_protocol = host_v1_cfg->forward_protocol;
@@ -1059,6 +1154,7 @@ host_ctx_t *ziti_sdk_c_host(void *ziti_ctx, tunneler_context tnlr, const char *s
             const ziti_l2_host_cfg_v1 *l2_host_v1_cfg = cfg;
             listen_opts_from_host_cfg_v1(&listen_opts, l2_host_v1_cfg->listen_options);
             listen_opts_p = &listen_opts;
+            host_ctx->connect_timeout_ms = connect_timeout_ms_from_cfg(l2_host_v1_cfg->listen_options);
             break;
         }
         case SERVER_CFG_V1: {

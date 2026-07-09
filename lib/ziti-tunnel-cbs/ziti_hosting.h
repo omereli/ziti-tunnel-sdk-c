@@ -64,6 +64,7 @@ struct hosted_service_ctx_s {
     const char *proxy_addr;
     tlsuv_connector_t *proxy_connector;
     tlsuv_connector_t *connector;
+    int64_t connect_timeout_ms;
 };
 
 struct tunneled_service_s {
